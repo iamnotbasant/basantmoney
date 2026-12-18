@@ -317,9 +317,11 @@ const Transactions = () => {
         }
 
         if (editingTransaction.is_auto_interest) {
+          // Tombstone: the auto system must not recreate this month's entry.
+          await InterestService.optOutMonth(editingTransaction.date.slice(0, 7), user?.id);
           toast({
             title: "Auto interest entry deleted",
-            description: "Notice: The next interest job run will re-estimate or recreate this entry for unlocked months.",
+            description: "It will not be recreated. You can resume auto interest for this month from Settings.",
           });
         }
       } else {

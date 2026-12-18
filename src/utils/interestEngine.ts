@@ -98,6 +98,40 @@ export function getPreviousDayString(dateStr: string): string {
 }
 
 /**
+ * Given a YYYY-MM-DD date string, returns the next day in YYYY-MM-DD format.
+ * Slice credits a day's interest the NEXT day, so this is also the credit date.
+ */
+export function getNextDayString(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+/** Credit date (YYYY-MM-DD) for an interest day: interest is credited next day. */
+export function getCreditDate(interestDate: string): string {
+  return getNextDayString(interestDate);
+}
+
+/**
+ * Whether an income row is an interest entry (auto or manual).
+ * Manual entries are recognised by category "Interest" or the
+ * "<Month> savings interest" / "Bank interest" note pattern.
+ */
+export function isInterestIncomeEntry(inc: {
+  is_auto_interest?: boolean | null;
+  category?: string | null;
+  notes?: string | null;
+  description?: string | null;
+}): boolean {
+  if (inc.is_auto_interest) return true;
+  const text = `${inc.notes || ''} ${inc.description || ''}`.toLowerCase();
+  if (/adjustment/.test(text)) return false; // true-up entry, not the month's interest
+  if ((inc.category || '').trim().toLowerCase() === 'interest') return true;
+  return /savings interest|bank interest/.test(text);
+}
+
+/**
  * Returns yesterday's date in Asia/Kolkata timezone as YYYY-MM-DD.
  */
 export function getKolkataYesterdayString(todayStr: string = getKolkataDateString()): string {
@@ -174,18 +208,28 @@ export function calculateDailyInterestRecords(
 }
 
 /**
- * Aggregate daily interest records by month (YYYY-MM).
- * Sums interest_amount for each month and rounds to 2 decimals.
+ * Aggregate daily interest records by CREDIT month (YYYY-MM).
+ * Slice credits each day's interest the next day, and the statement's
+ * monthly total is the sum CREDITED in that month — so an interest day
+ * belongs to the month of interest_date + 1. Only interest already
+ * credited on or before `todayStr` is counted (credited-so-far), which
+ * is what makes the app balance match the bank on any given day.
+ * Verified against the 1 Oct–18 Dec 2026 statement: Oct ₹47.43,
+ * Nov ₹46.29, Dec 1–18 ₹22.43.
  */
-export function aggregateMonthlyInterest(records: InterestDayRecord[]): Record<string, number> {
+export function aggregateMonthlyInterest(
+  records: InterestDayRecord[],
+  todayStr: string = getKolkataDateString()
+): Record<string, number> {
   const monthlySums: Record<string, number> = {};
 
   for (const record of records) {
-    const month = record.interest_date.slice(0, 7);
+    const creditDate = getCreditDate(record.interest_date);
+    if (creditDate > todayStr) continue; // not credited yet
+    const month = creditDate.slice(0, 7);
     monthlySums[month] = (monthlySums[month] || 0) + record.interest_amount;
   }
 
-  // Ensure 2 decimal rounding on all monthly sums
   const result: Record<string, number> = {};
   for (const [month, sum] of Object.entries(monthlySums)) {
     result[month] = roundToTwoDecimals(sum);

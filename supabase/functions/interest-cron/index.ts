@@ -1,35 +1,47 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
+// Interest cron — mirrors src/services/interestService.ts exactly:
+// - Daily interest = closing balance × rate ÷ 365, interest-days up to
+//   YESTERDAY only (slice credits yesterday's interest today).
+// - Month entry = sum CREDITED in that month (credit-date attribution),
+//   credited-so-far dated today for the current month; locks at final
+//   total dated month-end on the 1st of the next month.
+// - ONE interest entry per month: a manual interest entry makes the auto
+//   system back off and remove its own entry for that month.
+// - Months in interest_optouts (user deleted the auto entry) are never
+//   recreated.
+// - Full recompute from 2026-08-01 so missing days backfill.
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
+
+// Statement-verified rates (slice, 1 Oct–18 Dec 2026). Merged over DB rows
+// so a stale DB cannot undershoot.
+const DEFAULT_RATES = [
+  { annual_rate_percent: 5.25, effective_from_date: '2026-08-01' },
+  { annual_rate_percent: 5.50, effective_from_date: '2026-10-07' },
+  { annual_rate_percent: 6.00, effective_from_date: '2026-12-04' },
+];
 
 function roundToTwo(num: number): number {
   return Math.round((num + Number.EPSILON) * 100) / 100;
 }
 
 function getKolkataDateString(d: Date = new Date()): string {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
+  return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  });
-  return formatter.format(d);
+  }).format(d);
 }
 
-function getPreviousDayString(dateStr: string): string {
+function shiftDay(dateStr: string, delta: number): string {
   const [y, m, d] = dateStr.split('-').map(Number);
   const date = new Date(Date.UTC(y, m - 1, d));
-  date.setUTCDate(date.getUTCDate() - 1);
-  return date.toISOString().slice(0, 10);
-}
-
-function getNextDayString(dateStr: string): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d));
-  date.setUTCDate(date.getUTCDate() + 1);
+  date.setUTCDate(date.getUTCDate() + delta);
   return date.toISOString().slice(0, 10);
 }
 
@@ -39,7 +51,7 @@ function getDateRange(startDate: string, endDate: string): string[] {
   let curr = startDate;
   while (curr <= endDate) {
     dates.push(curr);
-    curr = getNextDayString(curr);
+    curr = shiftDay(curr, 1);
   }
   return dates;
 }
@@ -57,6 +69,14 @@ function getInterestDescription(yearMonth: string): string {
   return `${monthName} savings interest`;
 }
 
+function isInterestIncomeEntry(inc: any): boolean {
+  if (inc.is_auto_interest) return true;
+  const text = `${inc.notes || ''} ${inc.description || ''}`.toLowerCase();
+  if (/adjustment/.test(text)) return false;
+  if ((inc.category || '').trim().toLowerCase() === 'interest') return true;
+  return /savings interest|bank interest/.test(text);
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders });
@@ -64,15 +84,12 @@ Deno.serve(async (req) => {
 
   const startTime = new Date();
   let trigger = 'cron';
-
   try {
     if (req.headers.get('content-type')?.includes('application/json')) {
       const body = await req.json().catch(() => ({}));
       if (body.trigger) trigger = body.trigger;
     }
-  } catch {
-    // default to cron
-  }
+  } catch { /* default to cron */ }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') || 'https://vobkfalffhihixfmaezo.supabase.co';
   const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
@@ -80,207 +97,167 @@ Deno.serve(async (req) => {
 
   try {
     const todayKolkata = getKolkataDateString();
+    const yesterdayKolkata = shiftDay(todayKolkata, -1);
+    const startDate = '2026-08-01';
+    const currentMonth = todayKolkata.slice(0, 7);
 
-    // 1. Fetch interest rates
-    const { data: rates, error: ratesError } = await supabase
+    // Rates: DB rows merged over verified defaults
+    const { data: dbRates } = await supabase
       .from('interest_rates')
       .select('*')
       .order('effective_from_date', { ascending: false });
-
-    if (ratesError || !rates || rates.length === 0) {
-      throw new Error(`Failed to fetch interest rates: ${ratesError?.message || 'No rates found'}`);
+    const byDate = new Map<string, any>();
+    for (const r of DEFAULT_RATES) byDate.set(r.effective_from_date, r);
+    for (const r of dbRates || []) {
+      if (!byDate.has(r.effective_from_date)) byDate.set(r.effective_from_date, r);
     }
+    const oct8 = byDate.get('2026-10-08');
+    if (oct8 && Number(oct8.annual_rate_percent) === 5.5) byDate.delete('2026-10-08');
+    const rates = Array.from(byDate.values()).sort((a, b) =>
+      b.effective_from_date.localeCompare(a.effective_from_date)
+    );
+    const rateFor = (d: string) =>
+      Number((rates.find(r => r.effective_from_date <= d) || rates[rates.length - 1]).annual_rate_percent);
 
-    // 2. Fetch distinct users
-    const { data: users, error: usersError } = await supabase
-      .from('profiles')
-      .select('id');
-
-    if (usersError || !users) {
-      throw new Error(`Failed to fetch users: ${usersError?.message}`);
-    }
+    const { data: users, error: usersError } = await supabase.from('profiles').select('id');
+    if (usersError || !users) throw new Error(`Failed to fetch users: ${usersError?.message}`);
 
     let totalDaysProcessed = 0;
 
     for (const user of users) {
       const userId = user.id;
 
-      // Determine starting date for backfill loop:
-      // Start from the day after the latest interest_days row, or 2026-08-01 if none exist
-      const { data: latestDayData } = await supabase
-        .from('interest_days')
-        .select('interest_date')
-        .eq('user_id', userId)
-        .order('interest_date', { ascending: false })
-        .limit(1);
-
-      let startDate = '2026-08-01';
-      if (latestDayData && latestDayData.length > 0 && latestDayData[0]?.interest_date) {
-        startDate = getNextDayString(latestDayData[0].interest_date);
-      }
-
-      if (startDate < '2026-08-01') {
-        startDate = '2026-08-01';
-      }
-
-      if (startDate > todayKolkata) {
-        // User is already fully up to date up to today
-        continue;
-      }
-
-      const datesToProcess = getDateRange(startDate, todayKolkata);
-      if (datesToProcess.length === 0) {
-        continue;
-      }
-
-      // Fetch user's primary bank account and transactions up to today
-      const [incomesRes, expensesRes, bankDataRes] = await Promise.all([
-        supabase
-          .from('user_income')
-          .select('id, amount, date, is_auto_interest, is_manually_edited, bank_account_id')
-          .eq('user_id', userId)
-          .lte('date', todayKolkata),
-        supabase
-          .from('user_expenses')
-          .select('amount, date')
-          .eq('user_id', userId)
-          .lte('date', todayKolkata),
-        supabase
-          .from('user_bank_accounts')
-          .select('id')
-          .eq('user_id', userId)
-          .order('is_primary', { ascending: false })
-          .limit(1),
+      const [incomesRes, expensesRes, bankDataRes, optOutsRes] = await Promise.all([
+        supabase.from('user_income').select('*').eq('user_id', userId),
+        supabase.from('user_expenses').select('*').eq('user_id', userId),
+        supabase.from('user_bank_accounts').select('id').eq('user_id', userId)
+          .order('is_primary', { ascending: false }).limit(1),
+        supabase.from('interest_optouts').select('month').eq('user_id', userId),
       ]);
-
-      const incomeList = incomesRes.data || [];
-      const expenseList = expensesRes.data || [];
+      const allIncomes = incomesRes.data || [];
+      const allExpenses = expensesRes.data || [];
       const primaryBankId = bankDataRes.data?.[0]?.id || null;
+      const optOutMonths = new Set((optOutsRes.data || []).map((r: any) => r.month));
+      const onPrimary = (row: any) =>
+        !primaryBankId || !row.bank_account_id || row.bank_account_id === primaryBankId;
 
-      // Track daily interest in this run to compute progressive closing balances
-      const processedDaysInRun: { date: string; interestAmount: number }[] = [];
+      const baseIncomes = allIncomes.filter(
+        (inc: any) => onPrimary(inc) && !(isInterestIncomeEntry(inc) && inc.date >= startDate)
+      );
+      const baseExpenses = allExpenses.filter(onPrimary);
 
-      // Process each unprocessed day in chronological order
-      for (const d of datesToProcess) {
-        const applicableRate = rates.find(r => r.effective_from_date <= d) || rates[rates.length - 1];
-        const ratePercent = Number(applicableRate.annual_rate_percent);
-        const dMonth = d.slice(0, 7);
+      const dates = getDateRange(startDate, yesterdayKolkata);
+      const dayRecords: any[] = [];
+      let creditedSoFar = 0;
+      for (const d of dates) {
+        const totalIncome = baseIncomes
+          .filter((inc: any) => inc.date <= d)
+          .reduce((sum: number, inc: any) => sum + Number(inc.amount), 0);
+        const totalExpense = baseExpenses
+          .filter((exp: any) => exp.date <= d)
+          .reduce((sum: number, exp: any) => sum + Number(exp.amount), 0);
+        const closingBalance = roundToTwo(totalIncome - totalExpense + creditedSoFar);
+        const ratePercent = rateFor(d);
+        const interestAmount = closingBalance > 0 && ratePercent > 0
+          ? roundToTwo((closingBalance * (ratePercent / 100)) / 365)
+          : 0;
+        dayRecords.push({
+          user_id: userId,
+          interest_date: d,
+          closing_balance: closingBalance,
+          annual_rate_percent: ratePercent,
+          interest_amount: interestAmount,
+          account: 'Slice',
+          updated_at: new Date().toISOString(),
+        });
+        creditedSoFar = roundToTwo(creditedSoFar + interestAmount);
+      }
 
-        // Filter out auto-interest entries of the month being calculated and future months
-        const baseIncome = incomeList
-          .filter(inc => inc.date <= d && !(inc.is_auto_interest && inc.date.slice(0, 7) >= dMonth))
-          .reduce((sum, inc) => sum + Number(inc.amount), 0);
-
-        const totalExpense = expenseList
-          .filter(exp => exp.date <= d)
-          .reduce((sum, exp) => sum + Number(exp.amount), 0);
-
-        // Accrued interest so far in this month from processed days in this run
-        const monthAccruedSoFar = processedDaysInRun
-          .filter(p => p.date.slice(0, 7) === dMonth && p.date < d)
-          .reduce((sum, p) => sum + p.interestAmount, 0);
-
-        const balanceBeforeInterest = roundToTwo(baseIncome - totalExpense + monthAccruedSoFar);
-
-        let interestAmount = 0;
-        if (balanceBeforeInterest > 0 && ratePercent > 0) {
-          interestAmount = roundToTwo((balanceBeforeInterest * (ratePercent / 100)) / 365);
-        }
-
-        const closingBalance = roundToTwo(balanceBeforeInterest + interestAmount);
-        processedDaysInRun.push({ date: d, interestAmount });
-
-        const { error: upsertDayError } = await supabase
+      if (dayRecords.length > 0) {
+        const { error } = await supabase
           .from('interest_days')
-          .upsert(
-            {
-              user_id: userId,
-              interest_date: d,
-              closing_balance: closingBalance,
-              annual_rate_percent: ratePercent,
-              interest_amount: interestAmount,
-              account: 'Slice',
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'user_id,interest_date,account' }
-          );
+          .upsert(dayRecords, { onConflict: 'user_id,interest_date,account' });
+        if (error) throw new Error(`Failed to persist interest_days: ${error.message}`);
+        totalDaysProcessed += dayRecords.length;
+      }
 
-        if (upsertDayError) {
-          console.error(`Error upserting interest_day ${d} for user ${userId}:`, upsertDayError);
+      // Month totals by credit date, credited-so-far only
+      const monthlySums: Record<string, number> = {};
+      for (const r of dayRecords) {
+        const creditDate = shiftDay(r.interest_date, 1);
+        if (creditDate > todayKolkata) continue;
+        const m = creditDate.slice(0, 7);
+        monthlySums[m] = roundToTwo((monthlySums[m] || 0) + r.interest_amount);
+      }
+
+      const months: string[] = [];
+      for (let m = startDate.slice(0, 7); m <= currentMonth;) {
+        months.push(m);
+        const [y, mo] = m.split('-').map(Number);
+        m = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
+      }
+
+      for (const month of months) {
+        const recomputedSum = monthlySums[month] ?? 0;
+        const isLocked = month < currentMonth;
+        const lastDay = getLastDayOfMonth(month);
+        const autoEntries = allIncomes.filter(
+          (inc: any) => inc.is_auto_interest && inc.date.startsWith(month)
+        );
+        const existingEntry = autoEntries[0];
+        const manualEntry = allIncomes.find(
+          (inc: any) => !inc.is_auto_interest && isInterestIncomeEntry(inc) && inc.date.startsWith(month)
+        );
+
+        if (manualEntry) {
+          if (autoEntries.length > 0) {
+            await supabase.from('user_income').delete().in('id', autoEntries.map((e: any) => e.id));
+          }
           continue;
         }
+        if (optOutMonths.has(month)) continue;
 
-        totalDaysProcessed++;
-      }
-
-      // Recompute and update monthly entries for all affected months
-      const affectedMonths = Array.from(new Set(datesToProcess.map(d => d.slice(0, 7))));
-
-      for (const month of affectedMonths) {
-        const lastDayOfMonth = getLastDayOfMonth(month);
-        const maxDateInMonth = todayKolkata < lastDayOfMonth ? todayKolkata : lastDayOfMonth;
-
-        const { data: monthDays, error: monthDaysError } = await supabase
-          .from('interest_days')
-          .select('interest_amount')
-          .eq('user_id', userId)
-          .gte('interest_date', `${month}-01`)
-          .lte('interest_date', maxDateInMonth);
-
-        if (!monthDaysError && monthDays) {
-          const monthlySum = roundToTwo(monthDays.reduce((sum, d) => sum + Number(d.interest_amount), 0));
-          const isLocked = month < todayKolkata.slice(0, 7);
-          const status = isLocked ? 'locked' : 'estimated';
-          const description = getInterestDescription(month);
-
-          // Check if user manually edited entry
-          const { data: existingEntry } = await supabase
-            .from('user_income')
-            .select('id, is_manually_edited, bank_account_id')
-            .eq('user_id', userId)
-            .eq('is_auto_interest', true)
-            .like('date', `${month}%`)
-            .maybeSingle();
-
-          if (existingEntry && existingEntry.is_manually_edited) {
-            // Do not overwrite manual edit
-            console.log(`Skipping monthly entry update for ${month} - marked manually edited`);
-          } else if (existingEntry) {
-            // Locked months with existing entries are never overwritten automatically
-            if (!isLocked) {
-              await supabase
-                .from('user_income')
-                .update({
-                  amount: monthlySum,
-                  auto_interest_status: status,
-                  bank_account_id: primaryBankId || existingEntry.bank_account_id,
-                  updated_at: new Date().toISOString(),
-                })
-                .eq('id', existingEntry.id);
-            }
-          } else {
-            // Recreate or create entry
-            await supabase
-              .from('user_income')
-              .insert({
-                user_id: userId,
-                source: 'Slice',
-                category: 'Interest',
-                notes: description,
-                amount: monthlySum,
-                date: lastDayOfMonth,
-                payment_method: 'UPI',
-                is_auto_interest: true,
-                auto_interest_status: status,
-                wallet_target: 'saving',
-                bank_account_id: primaryBankId,
-              });
+        if (existingEntry) {
+          if (existingEntry.is_manually_edited) continue;
+          const wasEstimated = existingEntry.auto_interest_status !== 'locked';
+          if (isLocked && !wasEstimated) continue; // locked: correction card only, in-app
+          const targetDate = isLocked ? lastDay : todayKolkata;
+          const targetStatus = isLocked ? 'locked' : 'estimated';
+          if (
+            Number(existingEntry.amount) !== recomputedSum ||
+            existingEntry.date !== targetDate ||
+            existingEntry.auto_interest_status !== targetStatus
+          ) {
+            await supabase.from('user_income').update({
+              amount: recomputedSum,
+              date: targetDate,
+              auto_interest_status: targetStatus,
+              bank_account_id: primaryBankId || existingEntry.bank_account_id,
+              updated_at: new Date().toISOString(),
+            }).eq('id', existingEntry.id);
           }
+          if (autoEntries.length > 1) {
+            await supabase.from('user_income').delete().in('id', autoEntries.slice(1).map((e: any) => e.id));
+          }
+        } else {
+          if (recomputedSum <= 0 && month !== currentMonth) continue;
+          await supabase.from('user_income').insert({
+            user_id: userId,
+            source: 'Slice',
+            category: 'Interest',
+            notes: getInterestDescription(month),
+            amount: recomputedSum,
+            date: isLocked ? lastDay : todayKolkata,
+            payment_method: 'UPI',
+            is_auto_interest: true,
+            auto_interest_status: isLocked ? 'locked' : 'estimated',
+            wallet_target: 'saving',
+            bank_account_id: primaryBankId,
+          });
         }
       }
     }
 
-    // Log successful run to interest_job_runs
     await supabase.from('interest_job_runs').insert({
       run_at: startTime.toISOString(),
       trigger,
@@ -301,8 +278,6 @@ Deno.serve(async (req) => {
     );
   } catch (err: any) {
     console.error('Interest cron job failed:', err);
-
-    // Attempt to log failure
     try {
       await supabase.from('interest_job_runs').insert({
         run_at: startTime.toISOString(),
@@ -311,16 +286,9 @@ Deno.serve(async (req) => {
         status: 'failed',
         error_message: err?.message || String(err),
       });
-    } catch {
-      // ignore
-    }
-
+    } catch { /* ignore */ }
     return new Response(
-      JSON.stringify({
-        success: false,
-        error: err?.message || String(err),
-        timestamp: new Date().toISOString(),
-      }),
+      JSON.stringify({ success: false, error: err?.message || String(err), timestamp: new Date().toISOString() }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

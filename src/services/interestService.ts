@@ -18,6 +18,10 @@ import {
   getRateForDate,
   getKolkataDateString,
   getKolkataYesterdayString,
+  getNextDayString,
+  getCreditDate,
+  aggregateMonthlyInterest,
+  isInterestIncomeEntry,
   getLastDayOfMonth,
   getInterestDescription,
   isMonthLocked,
@@ -34,9 +38,13 @@ import {
 import { toast } from 'sonner';
 
 // Default seeded rates if not yet in database
+// Verified against the slice statement (1 Oct–18 Dec 2026), paise-exact:
+// 5.25% to interest-day 6 Oct, 5.50% interest-days 7 Oct–3 Dec,
+// 6.00% from interest-day 4 Dec 2026 (100% RBI repo rate).
 export const DEFAULT_INTEREST_RATES: InterestRate[] = [
   { annual_rate_percent: 5.25, effective_from_date: '2026-08-01', account: 'Slice' },
-  { annual_rate_percent: 5.50, effective_from_date: '2026-10-08', account: 'Slice' },
+  { annual_rate_percent: 5.50, effective_from_date: '2026-10-07', account: 'Slice' },
+  { annual_rate_percent: 6.00, effective_from_date: '2026-12-04', account: 'Slice' },
 ];
 
 export interface ReconciliationReport {
@@ -101,8 +109,9 @@ export class InterestService {
         .order('effective_from_date', { ascending: false });
 
       if (!error && data && data.length > 0) {
-        localStorage.setItem(this.STORAGE_KEY_RATES, JSON.stringify(data));
-        return data as InterestRate[];
+        const merged = this.mergeRates(data as InterestRate[]);
+        localStorage.setItem(this.STORAGE_KEY_RATES, JSON.stringify(merged));
+        return merged;
       }
     } catch (e) {
       console.warn('Could not fetch interest_rates from DB, checking cache:', e);
@@ -111,7 +120,7 @@ export class InterestService {
     const cached = localStorage.getItem(this.STORAGE_KEY_RATES);
     if (cached) {
       try {
-        return JSON.parse(cached);
+        return this.mergeRates(JSON.parse(cached));
       } catch {
         // fallback
       }
@@ -147,6 +156,95 @@ export class InterestService {
     localStorage.setItem(this.STORAGE_KEY_RATES, JSON.stringify(updated));
 
     return true;
+  }
+
+  /**
+   * Merge stored rates with the statement-verified defaults. Defaults fill
+   * gaps (e.g. the 6.00% row from 4 Dec 2026) and correct the 5.50%
+   * effective date (7 Oct, not 8 Oct); a stored rate on the same
+   * effective date as a default wins only if it differs by design in
+   * Settings — same-date duplicates collapse to one row.
+   */
+  static mergeRates(stored: InterestRate[]): InterestRate[] {
+    const byDate = new Map<string, InterestRate>();
+    for (const r of DEFAULT_INTEREST_RATES) byDate.set(r.effective_from_date, r);
+    for (const r of stored) {
+      const existing = byDate.get(r.effective_from_date);
+      // Keep the verified default when the stored row is the old seed value
+      // for a different date (5.50% @ 2026-10-08) — handled below by date.
+      if (!existing) byDate.set(r.effective_from_date, r);
+    }
+    // Drop the superseded seed row: 5.50% effective 2026-10-08 (true date 7 Oct)
+    const oct8 = byDate.get('2026-10-08');
+    if (oct8 && Number(oct8.annual_rate_percent) === 5.5) byDate.delete('2026-10-08');
+    return Array.from(byDate.values()).sort((a, b) =>
+      b.effective_from_date.localeCompare(a.effective_from_date)
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // OPT-OUTS (tombstones): deleting an auto entry must stick.
+  // Stored in interest_optouts table when available, always mirrored to
+  // localStorage so the fix works even before the DB migration is applied.
+  // --------------------------------------------------------------------------
+
+  private static STORAGE_KEY_OPTOUTS = 'interest_optouts';
+
+  static getLocalOptOuts(): string[] {
+    try {
+      const raw = localStorage.getItem(this.STORAGE_KEY_OPTOUTS);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  static async getOptOutMonths(userId?: string): Promise<string[]> {
+    const months = new Set<string>(this.getLocalOptOuts());
+    if (userId) {
+      try {
+        const { data, error } = await supabase
+          .from('interest_optouts' as any)
+          .select('month')
+          .eq('user_id', userId);
+        if (!error && data) {
+          for (const row of data as any[]) months.add(row.month);
+          localStorage.setItem(this.STORAGE_KEY_OPTOUTS, JSON.stringify(Array.from(months)));
+        }
+      } catch {
+        // Table may not exist yet — localStorage tombstones still apply.
+      }
+    }
+    return Array.from(months);
+  }
+
+  static async optOutMonth(month: string, userId?: string): Promise<void> {
+    const local = new Set(this.getLocalOptOuts());
+    local.add(month);
+    try {
+      localStorage.setItem(this.STORAGE_KEY_OPTOUTS, JSON.stringify(Array.from(local)));
+    } catch { /* ignore */ }
+    if (userId) {
+      try {
+        await supabase.from('interest_optouts' as any).upsert(
+          [{ user_id: userId, month }],
+          { onConflict: 'user_id,month' }
+        );
+      } catch { /* table may not exist yet */ }
+    }
+  }
+
+  static async resumeAutoInterest(month: string, userId?: string): Promise<void> {
+    const local = this.getLocalOptOuts().filter(m => m !== month);
+    try {
+      localStorage.setItem(this.STORAGE_KEY_OPTOUTS, JSON.stringify(local));
+    } catch { /* ignore */ }
+    if (userId) {
+      try {
+        await supabase.from('interest_optouts' as any).delete().eq('user_id', userId).eq('month', month);
+      } catch { /* table may not exist yet */ }
+    }
+    await this.recalculateInterest('manual', userId);
   }
 
   // --------------------------------------------------------------------------
@@ -888,8 +986,29 @@ export class InterestService {
   // --------------------------------------------------------------------------
 
   /**
-   * Recalculate interest for past days up to yesterday.
-   * Safe, idempotent, can be called on app-open or via Settings "Recalculate interest now".
+   * Recalculate interest per-day exactly like slice credits it:
+   * - Daily interest = closing balance × rate ÷ 365, on interest-days up to
+   *   YESTERDAY only (bank credits yesterday's interest today; accruing
+   *   today would always include one uncredited day).
+   * - Closing balance for a day = non-interest income − expenses on the
+   *   primary account up to that day + interest CREDITED up to that day
+   *   (intra-month compounding; interest entries themselves are excluded
+   *   from the base so manual/auto entries never double-count).
+   * - A month's entry = sum CREDITED in that month (credit-date
+   *   attribution), credited-so-far for the current month, dated TODAY —
+   *   so the app balance can match the bank on any day. On the 1st of the
+   *   next month it locks at the final total, dated month-end.
+   * - ONE interest entry per month: if a MANUAL interest entry exists for
+   *   a month, the auto system backs off entirely and removes its own
+   *   entry for that month (manual is truth).
+   * - Months the user opted out of (deleted the auto entry) are never
+   *   recreated until resumed from Settings.
+   * - Full recompute from 2026-08-01 every run (cheap, ~140 days), so
+   *   missing days in earlier months backfill and backdated edits fix
+   *   accruals. Locked auto entries are never silently rewritten — a
+   *   difference surfaces as a pending correction instead.
+   * Verified vs slice statement 1 Oct–18 Dec 2026: Oct ₹47.43,
+   * Nov ₹46.29, Dec 1–18 ₹22.43.
    */
   static async recalculateInterest(
     trigger: 'cron' | 'app-open' | 'manual' = 'manual',
@@ -901,18 +1020,16 @@ export class InterestService {
     currentMonthTotal: number;
   }> {
     const todayStr = getKolkataDateString();
-    if (fromDate > todayStr) {
+    const yesterdayStr = getKolkataYesterdayString(todayStr);
+    const startDate = fromDate < '2026-08-01' ? '2026-08-01' : fromDate;
+    if (startDate > yesterdayStr) {
       return { daysProcessed: 0, pendingCorrections: [], currentMonthTotal: 0 };
     }
 
     const rates = await this.getInterestRates('Slice');
-    const dates = getDateRange(fromDate, todayStr);
+    const optOutMonths = await this.getOptOutMonths(userId);
 
-    // Fetch transactions
-    let allIncomes: any[] = [];
-    let allExpenses: any[] = [];
-
-    // Resolve user's primary bank account so bank_account_id is always assigned
+    // Resolve user's primary bank account (accrual base = this account only)
     let primaryBankId: string | null = null;
     if (userId) {
       try {
@@ -922,9 +1039,7 @@ export class InterestService {
           .eq('user_id', userId)
           .order('is_primary', { ascending: false })
           .limit(1);
-        if (bankData && bankData.length > 0) {
-          primaryBankId = bankData[0].id;
-        }
+        if (bankData && bankData.length > 0) primaryBankId = bankData[0].id;
       } catch (e) {
         console.warn('Could not fetch bank accounts:', e);
       }
@@ -932,7 +1047,12 @@ export class InterestService {
     if (!primaryBankId && typeof localStorage !== 'undefined') {
       primaryBankId = localStorage.getItem('currentBankAccountId');
     }
+    const onPrimaryAccount = (row: any) =>
+      !primaryBankId || !row.bank_account_id || row.bank_account_id === primaryBankId;
 
+    // Fetch transactions
+    let allIncomes: any[] = [];
+    let allExpenses: any[] = [];
     if (userId) {
       try {
         const fetchAllUserRecords = async (table: 'user_income' | 'user_expenses') => {
@@ -947,9 +1067,7 @@ export class InterestService {
               .order('date', { ascending: true })
               .order('id', { ascending: true })
               .range(from, from + pageSize - 1);
-            if (error) {
-              throw new Error(`Database error querying ${table}: ${error.message}`);
-            }
+            if (error) throw new Error(`Database error querying ${table}: ${error.message}`);
             if (!data || data.length === 0) break;
             records.push(...data);
             if (data.length < pageSize) break;
@@ -957,7 +1075,6 @@ export class InterestService {
           }
           return records;
         };
-
         const [incData, expData] = await Promise.all([
           fetchAllUserRecords('user_income'),
           fetchAllUserRecords('user_expenses'),
@@ -972,8 +1089,6 @@ export class InterestService {
         throw e;
       }
     }
-
-    // Fallback to localStorage if no DB transactions found
     if (allIncomes.length === 0 && allExpenses.length === 0) {
       const bankId = localStorage.getItem('currentBankAccountId');
       const incKey = bankId ? `incomeData:${bankId}` : 'incomeData';
@@ -982,31 +1097,28 @@ export class InterestService {
       allExpenses = JSON.parse(localStorage.getItem(expKey) || localStorage.getItem('expenseData') || '[]');
     }
 
-    const currentMonth = todayStr.slice(0, 7);
+    // Per-day closing balances. Interest entries dated on/after the window
+    // start are excluded from the base (their credited interest is added
+    // back day by day below); older interest entries were already credited
+    // before the window, so they stay in the opening balance.
+    const baseIncomes = allIncomes.filter(
+      inc => onPrimaryAccount(inc) && !(isInterestIncomeEntry(inc) && inc.date >= startDate)
+    );
+    const baseExpenses = allExpenses.filter(onPrimaryAccount);
+
+    const dates = getDateRange(startDate, yesterdayStr);
     const dayRecords: InterestDayRecord[] = [];
-
-    // Calculate closing balance and daily interest for each date
+    let creditedSoFar = 0; // interest credited on or before the current day
     for (const d of dates) {
-      const dayMonth = d.slice(0, 7);
-
-      // Cumulative income up to date d, EXCLUDING auto interest of the month of d
-      const totalIncome = allIncomes
-        .filter(inc => {
-          if (inc.date > d) return false;
-          if (inc.is_auto_interest && inc.date.slice(0, 7) === dayMonth) return false;
-          return true;
-        })
+      const totalIncome = baseIncomes
+        .filter(inc => inc.date <= d)
         .reduce((sum, inc) => sum + Number(inc.amount), 0);
-
-      const totalExpense = allExpenses
+      const totalExpense = baseExpenses
         .filter(exp => exp.date <= d)
         .reduce((sum, exp) => sum + Number(exp.amount), 0);
-
-      // Slice total balance (Main + Needs + Wants)
-      const closingBalance = roundToTwoDecimals(totalIncome - totalExpense);
+      const closingBalance = roundToTwoDecimals(totalIncome - totalExpense + creditedSoFar);
       const rate = getRateForDate(rates, d);
       const interest = calculateDailyInterest(closingBalance, rate);
-
       dayRecords.push({
         interest_date: d,
         closing_balance: closingBalance,
@@ -1015,9 +1127,12 @@ export class InterestService {
         account: 'Slice',
         user_id: userId,
       });
+      // Today's interest is credited tomorrow — it joins the base from
+      // tomorrow's closing balance onward (compounding).
+      creditedSoFar = roundToTwoDecimals(creditedSoFar + interest);
     }
 
-    // Persist day records to Supabase interest_days (and local cache) with read-back verification
+    // Persist day records
     if (userId && dayRecords.length > 0) {
       const { error: upsertErr } = await supabase.from('interest_days').upsert(dayRecords, {
         onConflict: 'user_id,interest_date,account',
@@ -1029,96 +1144,72 @@ export class InterestService {
         toast.error(errMsg);
         throw new Error(errMsg);
       }
-
-      // Read-back verification
-      const { data: readBackDays, error: readBackErr } = await supabase
-        .from('interest_days')
-        .select('id')
-        .eq('user_id', userId)
-        .eq('account', 'Slice')
-        .gte('interest_date', fromDate)
-        .lte('interest_date', todayStr);
-
-      if (readBackErr) {
-        console.warn('Read-back verification query for interest_days returned notice:', readBackErr.message);
-      }
     }
-    // Merge dayRecords into local cache so earlier days are not lost
     try {
       const cachedDaysRaw = localStorage.getItem(this.STORAGE_KEY_DAYS);
       const cachedDays: InterestDayRecord[] = cachedDaysRaw ? JSON.parse(cachedDaysRaw) : [];
       const dayMap = new Map<string, InterestDayRecord>();
-      for (const d of cachedDays) {
-        if (d.interest_date) dayMap.set(d.interest_date, d);
-      }
-      for (const d of dayRecords) {
-        if (d.interest_date) dayMap.set(d.interest_date, d);
-      }
-      const mergedDays = Array.from(dayMap.values()).sort((a, b) => a.interest_date.localeCompare(b.interest_date));
+      for (const d of cachedDays) if (d.interest_date) dayMap.set(d.interest_date, d);
+      for (const d of dayRecords) if (d.interest_date) dayMap.set(d.interest_date, d);
+      const mergedDays = Array.from(dayMap.values()).sort((a, b) =>
+        a.interest_date.localeCompare(b.interest_date)
+      );
       localStorage.setItem(this.STORAGE_KEY_DAYS, JSON.stringify(mergedDays));
     } catch {
       localStorage.setItem(this.STORAGE_KEY_DAYS, JSON.stringify(dayRecords));
     }
 
-    // Aggregate by month
-    const monthlySums: Record<string, number> = {};
-    for (const r of dayRecords) {
-      const m = r.interest_date.slice(0, 7);
-      monthlySums[m] = roundToTwoDecimals((monthlySums[m] || 0) + r.interest_amount);
-    }
-
+    // Month totals by credit date, credited-so-far only
+    const monthlySums = aggregateMonthlyInterest(dayRecords, todayStr);
+    const currentMonth = todayStr.slice(0, 7);
     const pendingCorrections: PendingCorrection[] = [];
     const dismissedCorrections = this.getDismissedCorrections();
-    const resolvedMonthlySums: Record<string, number> = {};
 
-    // Check each month's entry
-    for (const [month, runSliceSum] of Object.entries(monthlySums)) {
+    // Every month from window start to current month gets reconciled,
+    // even if its credited sum is 0 / missing from monthlySums.
+    const months: string[] = [];
+    for (let m = startDate.slice(0, 7); m <= currentMonth; ) {
+      months.push(m);
+      const [y, mo] = m.split('-').map(Number);
+      m = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
+    }
+
+    for (const month of months) {
+      const recomputedSum = monthlySums[month] ?? 0;
       const isLocked = isMonthLocked(month, todayStr);
       const monthDescription = getInterestDescription(month);
       const lastDay = getLastDayOfMonth(month);
 
-      // CRITICAL FIX: Fetch full month sum from persisted interest_days so catch-up runs
-      // (which only process a 1-day slice) do NOT overwrite the full month sum with a partial sum!
-      let recomputedSum = runSliceSum;
-      let monthFetchFailed = false;
-      if (userId) {
-        try {
-          const maxDateInMonth = todayStr < lastDay ? todayStr : lastDay;
-          const { data: monthDayRows, error: monthErr } = await supabase
-            .from('interest_days')
-            .select('interest_amount')
-            .eq('user_id', userId)
-            .eq('account', 'Slice')
-            .gte('interest_date', `${month}-01`)
-            .lte('interest_date', maxDateInMonth);
-          if (monthErr) {
-            console.error(`Error fetching full month interest_days for ${month}:`, monthErr);
-            monthFetchFailed = true;
-          } else if (monthDayRows && monthDayRows.length > 0) {
-            recomputedSum = roundToTwoDecimals(
-              monthDayRows.reduce((sum, r) => sum + (Number(r.interest_amount) || 0), 0)
-            );
-          }
-        } catch (fetchErr) {
-          console.error(`Exception fetching full month interest_days for ${month}:`, fetchErr);
-          monthFetchFailed = true;
-        }
-      }
-
-      if (monthFetchFailed) {
-        console.warn(`Skipping month ${month} auto-interest write because full-month query failed.`);
-        continue;
-      }
-      resolvedMonthlySums[month] = recomputedSum;
-
-      // Find existing auto-interest entry for this month
-      const existingEntry = allIncomes.find(
+      const autoEntries = allIncomes.filter(
         inc => inc.is_auto_interest && inc.date.startsWith(month)
       );
+      const existingEntry = autoEntries[0];
+      const manualEntry = allIncomes.find(
+        inc => !inc.is_auto_interest && isInterestIncomeEntry(inc) && inc.date.startsWith(month)
+      );
 
-      if (isLocked) {
-        // Locked month: NEVER automatically modify (Spec §5)
-        if (existingEntry) {
+      // ONE entry per month: manual entry wins, auto backs off completely.
+      if (manualEntry) {
+        if (userId && autoEntries.length > 0) {
+          const { error } = await supabase
+            .from('user_income')
+            .delete()
+            .in('id', autoEntries.map(e => e.id));
+          if (error) console.warn(`Could not remove duplicate auto entry for ${month}:`, error);
+        }
+        continue;
+      }
+
+      // User deleted the auto entry for this month — never recreate it.
+      if (optOutMonths.includes(month)) continue;
+
+      if (!userId) continue;
+
+      if (existingEntry) {
+        if (existingEntry.is_manually_edited) continue;
+        const wasEstimated = existingEntry.auto_interest_status !== 'locked';
+        if (isLocked && !wasEstimated) {
+          // Locked: never silently rewrite; surface a correction instead.
           const diff = calculateMonthlyDifference(recomputedSum, Number(existingEntry.amount));
           if (Math.abs(diff) > 0.05 && !dismissedCorrections.includes(month)) {
             pendingCorrections.push({
@@ -1129,67 +1220,59 @@ export class InterestService {
               diff,
             });
           }
+          continue;
         }
-      } else {
-        // Unlocked / Current month: update automatically unless manually edited
-        if (existingEntry) {
-          if (!existingEntry.is_manually_edited && userId) {
-            const { error: updateErr } = await supabase
-              .from('user_income')
-              .update({
-                amount: recomputedSum,
-                auto_interest_status: 'estimated',
-                bank_account_id: primaryBankId || existingEntry.bank_account_id,
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', existingEntry.id);
-            if (updateErr) {
-              const errMsg = `Could not update monthly entry for ${month}: ${updateErr.message}`;
-              console.error(errMsg);
-              await this.logJobRun(trigger, 0, 'failed', updateErr.message, userId);
-              toast.error(errMsg);
-              throw new Error(errMsg);
-            }
-          }
-        } else if (userId) {
-          // Recreate deleted or missing entry (Spec §3)
-          const { error: insertErr } = await supabase.from('user_income').insert([{
-            user_id: userId,
-            source: 'Slice',
-            category: 'Interest',
-            notes: monthDescription,
-            amount: recomputedSum,
-            date: lastDay,
-            payment_method: 'UPI',
-            is_auto_interest: true,
-            auto_interest_status: 'estimated',
-            wallet_target: 'saving',
-            bank_account_id: primaryBankId,
-          }]);
-          if (insertErr) {
-            const errMsg = `Could not recreate monthly entry for ${month}: ${insertErr.message}`;
+        // Current month: credited-so-far, dated today.
+        // Just-locked month (was estimated): final total, dated month-end.
+        const targetDate = isLocked ? lastDay : todayStr;
+        const targetStatus = isLocked ? 'locked' : 'estimated';
+        if (
+          Number(existingEntry.amount) !== recomputedSum ||
+          existingEntry.date !== targetDate ||
+          existingEntry.auto_interest_status !== targetStatus
+        ) {
+          const { error: updateErr } = await supabase
+            .from('user_income')
+            .update({
+              amount: recomputedSum,
+              date: targetDate,
+              auto_interest_status: targetStatus,
+              bank_account_id: primaryBankId || existingEntry.bank_account_id,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', existingEntry.id);
+          if (updateErr) {
+            const errMsg = `Could not update monthly entry for ${month}: ${updateErr.message}`;
             console.error(errMsg);
-            await this.logJobRun(trigger, 0, 'failed', insertErr.message, userId);
+            await this.logJobRun(trigger, 0, 'failed', updateErr.message, userId);
             toast.error(errMsg);
             throw new Error(errMsg);
           }
-          toast.info(`Auto interest entry for ${month} was recreated with ₹${recomputedSum.toFixed(2)}`);
         }
-
-        // Read-back verification for unlocked month
-        if (userId) {
-          const { data: verifiedRows, error: vErr } = await supabase
-            .from('user_income')
-            .select('id, amount, bank_account_id')
-            .eq('user_id', userId)
-            .eq('is_auto_interest', true)
-            .like('date', `${month}%`)
-            .order('id', { ascending: false })
-            .limit(1);
-
-          if (vErr) {
-            console.warn(`Verification read-back for ${month} noticed:`, vErr.message);
-          }
+        // Clean up any duplicate auto entries for the month
+        if (autoEntries.length > 1) {
+          await supabase.from('user_income').delete().in('id', autoEntries.slice(1).map(e => e.id));
+        }
+      } else {
+        // No entry yet (current month, or a locked month that never got
+        // one). Skip creating zero entries for old months.
+        if (recomputedSum <= 0 && month !== currentMonth) continue;
+        const { error: insertErr } = await supabase.from('user_income').insert([{
+          user_id: userId,
+          source: 'Slice',
+          category: 'Interest',
+          notes: monthDescription,
+          amount: recomputedSum,
+          date: isLocked ? lastDay : todayStr,
+          payment_method: 'UPI',
+          is_auto_interest: true,
+          auto_interest_status: isLocked ? 'locked' : 'estimated',
+          wallet_target: 'saving',
+          bank_account_id: primaryBankId,
+        }]);
+        if (insertErr) {
+          // Unique-index race (another tab/cron created it first) is fine.
+          console.warn(`Could not create monthly entry for ${month}:`, insertErr.message);
         }
       }
     }
@@ -1207,7 +1290,7 @@ export class InterestService {
     return {
       daysProcessed: dayRecords.length,
       pendingCorrections,
-      currentMonthTotal: resolvedMonthlySums[currentMonth] ?? (monthlySums[currentMonth] || 0),
+      currentMonthTotal: monthlySums[currentMonth] || 0,
     };
   }
 
@@ -1217,60 +1300,43 @@ export class InterestService {
 
   static async checkAndRunCatchUp(userId?: string): Promise<boolean> {
     const todayStr = getKolkataDateString();
-    const currentMonth = todayStr.slice(0, 7);
-    const monthStart = `${currentMonth}-01`;
+    const yesterdayStr = getKolkataYesterdayString(todayStr);
 
     let latestRecordedDate: string | null = null;
-    let latestRecordedClosingBalance: number | null = null;
-
     if (userId) {
       try {
         const { data } = await supabase
           .from('interest_days')
-          .select('interest_date, closing_balance')
+          .select('interest_date')
           .eq('user_id', userId)
           .order('interest_date', { ascending: false })
           .limit(1);
-
-        if (data && data.length > 0) {
-          latestRecordedDate = data[0].interest_date;
-          latestRecordedClosingBalance = Number(data[0].closing_balance);
-        }
+        if (data && data.length > 0) latestRecordedDate = data[0].interest_date;
       } catch (e) {
         console.warn('Error querying latest interest_date:', e);
       }
     }
-
     if (!latestRecordedDate) {
       const cached = localStorage.getItem(this.STORAGE_KEY_DAYS);
       if (cached) {
         try {
           const list = JSON.parse(cached);
-          if (list.length > 0) {
-            latestRecordedDate = list[list.length - 1].interest_date;
-            latestRecordedClosingBalance = Number(list[list.length - 1].closing_balance);
-          }
-        } catch {
-          // ignore
-        }
+          if (list.length > 0) latestRecordedDate = list[list.length - 1].interest_date;
+        } catch { /* ignore */ }
       }
     }
 
-    // Determine if catch-up or re-sync is needed:
-    // 1. Missing days up to today (latestRecordedDate < todayStr)
-    // 2. OR today's record has legacy flat closing balance (e.g. 11130.05 instead of progressive >= 11150)
-    // 3. OR this session hasn't verified sync for todayStr
-    const sessionSynced = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('interest_synced_today') === todayStr;
-    const isOutdatedBalance =
-      latestRecordedDate === todayStr &&
-      latestRecordedClosingBalance !== null &&
-      Math.abs(latestRecordedClosingBalance - 11130.05) < 0.05;
-
-    const needsSync = !latestRecordedDate || latestRecordedDate < todayStr || isOutdatedBalance || !sessionSynced;
+    // Sync once per session, and whenever interest-days lag behind
+    // yesterday. Full recompute backfills any missing earlier days and
+    // removes duplicate auto entries next to manual ones.
+    const sessionSynced =
+      typeof sessionStorage !== 'undefined' &&
+      sessionStorage.getItem('interest_synced_today') === todayStr;
+    const needsSync = !latestRecordedDate || latestRecordedDate < yesterdayStr || !sessionSynced;
 
     if (needsSync) {
       try {
-        const result = await this.recalculateInterest('app-open', userId, monthStart);
+        const result = await this.recalculateInterest('app-open', userId);
         if (typeof sessionStorage !== 'undefined') {
           sessionStorage.setItem('interest_synced_today', todayStr);
         }
@@ -1287,6 +1353,7 @@ export class InterestService {
 
     return false;
   }
+
 
   // --------------------------------------------------------------------------
   // LOCKED MONTH CORRECTIONS (Spec §5)
@@ -1436,30 +1503,38 @@ export class InterestService {
   // --------------------------------------------------------------------------
 
   static async getDailyBreakdown(yearMonth: string, userId?: string): Promise<InterestDayRecord[]> {
+    // Credit-date attribution: the month's rows are the interest days
+    // CREDITED in that month (interest_date + 1 in month), credited so far.
+    const todayStr = getKolkataDateString();
+    const rangeStart = getKolkataYesterdayString(`${yearMonth}-01`);
+    const rangeEnd = getKolkataYesterdayString(getLastDayOfMonth(yearMonth));
+    const inMonth = (r: InterestDayRecord) =>
+      getCreditDate(r.interest_date).startsWith(yearMonth) &&
+      getCreditDate(r.interest_date) <= todayStr;
+
     if (userId) {
       try {
         const { data, error } = await supabase
           .from('interest_days')
           .select('*')
           .eq('user_id', userId)
-          .gte('interest_date', `${yearMonth}-01`)
-          .lte('interest_date', getLastDayOfMonth(yearMonth))
+          .gte('interest_date', rangeStart)
+          .lte('interest_date', rangeEnd)
           .order('interest_date', { ascending: true });
 
         if (!error && data && data.length > 0) {
-          return data as InterestDayRecord[];
+          return (data as InterestDayRecord[]).filter(inMonth);
         }
       } catch (e) {
         console.warn('Error getting daily breakdown from DB:', e);
       }
     }
 
-    // Fallback to local cache
     const raw = localStorage.getItem(this.STORAGE_KEY_DAYS);
     if (raw) {
       try {
         const list: InterestDayRecord[] = JSON.parse(raw);
-        return list.filter(r => r.interest_date.startsWith(yearMonth));
+        return list.filter(inMonth);
       } catch {
         // ignore
       }

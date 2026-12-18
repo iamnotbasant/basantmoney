@@ -33,6 +33,8 @@ export const InterestSettingsSection: React.FC = () => {
     isRecalculating,
     recalculateNow,
     addNewRate,
+    optOutMonths,
+    resumeOptOut,
   } = useInterest();
 
   const [isAddRateOpen, setIsAddRateOpen] = useState(false);
@@ -274,6 +276,28 @@ export const InterestSettingsSection: React.FC = () => {
           </Table>
         </div>
       </div>
+
+      {/* Opted-out months: auto entry deleted by user, never recreated */}
+      {optOutMonths.length > 0 && (
+        <div className="border rounded-lg p-4 space-y-3 bg-card">
+          <div>
+            <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+              Auto Interest Paused
+            </span>
+            <p className="text-sm text-muted-foreground mt-1">
+              You deleted the auto interest entry for these months, so it will not be recreated.
+            </p>
+          </div>
+          {optOutMonths.map(month => (
+            <div key={month} className="flex items-center justify-between gap-3 text-sm">
+              <span className="font-medium">{month}</span>
+              <Button variant="outline" size="sm" onClick={() => resumeOptOut(month)}>
+                Resume auto interest
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Reconciliation Dialog */}
       <Dialog open={isReportOpen} onOpenChange={setIsReportOpen}>

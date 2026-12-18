@@ -20,6 +20,7 @@ export const useInterest = () => {
   const [reconciliationReport, setReconciliationReport] = useState<ReconciliationReport | null>(null);
   const [pendingCorrections, setPendingCorrections] = useState<PendingCorrection[]>([]);
   const [verifiedMonths, setVerifiedMonths] = useState<string[]>([]);
+  const [optOutMonths, setOptOutMonths] = useState<string[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [isRecalculating, setIsRecalculating] = useState<boolean>(false);
 
@@ -34,12 +35,13 @@ export const useInterest = () => {
       setLastJobRun(runInfo);
       setReconciliationReport(InterestService.getReconciliationReport());
       setVerifiedMonths(InterestService.getVerifiedMonths());
+      setOptOutMonths(await InterestService.getOptOutMonths(user?.id));
     } catch (e) {
       console.warn('Error refreshing interest data:', e);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user?.id]);
 
   // Run on mount or user change: check first-run migration & catch-up
   useEffect(() => {
@@ -203,6 +205,13 @@ export const useInterest = () => {
     return res;
   };
 
+  const resumeOptOut = async (month: string) => {
+    await InterestService.resumeAutoInterest(month, user?.id);
+    setOptOutMonths(prev => prev.filter(m => m !== month));
+    toast.success(`Auto interest resumed for ${month}`);
+    await refreshData();
+  };
+
   const getDailyBreakdown = async (yearMonth: string): Promise<InterestDayRecord[]> => {
     return InterestService.getDailyBreakdown(yearMonth, user?.id);
   };
@@ -221,6 +230,8 @@ export const useInterest = () => {
     dismissCorrection: handleDismissCorrection,
     verifyMonth: handleVerifyMonth,
     getDailyBreakdown,
+    optOutMonths,
+    resumeOptOut,
     refreshData,
   };
 };

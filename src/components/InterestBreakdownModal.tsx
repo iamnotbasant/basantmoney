@@ -17,7 +17,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Loader2, Calendar, TrendingUp } from 'lucide-react';
-import { InterestDayRecord, getInterestDescription } from '@/utils/interestEngine';
+import { InterestDayRecord, getInterestDescription, getCreditDate } from '@/utils/interestEngine';
 import { InterestService } from '@/services/interestService';
 
 interface InterestBreakdownModalProps {
@@ -106,7 +106,7 @@ export const InterestBreakdownModal: React.FC<InterestBreakdownModalProps> = ({
             <span className="font-semibold">{yearMonth}</span>
           </div>
           <div>
-            <span className="text-muted-foreground">Total Accrued: </span>
+            <span className="text-muted-foreground">Total Credited: </span>
             <span className="font-bold text-green-600 dark:text-emerald-400">₹{displayTotal.toFixed(2)}</span>
           </div>
           <div>
@@ -130,7 +130,8 @@ export const InterestBreakdownModal: React.FC<InterestBreakdownModalProps> = ({
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Date</TableHead>
+                  <TableHead>Interest Day</TableHead>
+                  <TableHead>Credited On</TableHead>
                   <TableHead className="text-right">Closing Balance</TableHead>
                   <TableHead className="text-right">Rate (% p.a.)</TableHead>
                   <TableHead className="text-right">Daily Interest</TableHead>
@@ -141,6 +142,9 @@ export const InterestBreakdownModal: React.FC<InterestBreakdownModalProps> = ({
                   <TableRow key={r.interest_date}>
                     <TableCell className="font-medium font-mono text-xs sm:text-sm">
                       {r.interest_date}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs sm:text-sm text-muted-foreground">
+                      {getCreditDate(r.interest_date)}
                     </TableCell>
                     <TableCell className="text-right">
                       ₹{Number(r.closing_balance).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
